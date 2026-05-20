@@ -32,6 +32,9 @@ samples/private/
 *.onnx
 *.mlmodelc/
 
+# Vendored third-party builds (whisper.cpp etc.)
+vendor/
+
 # Build artifacts
 dist/
 build/
