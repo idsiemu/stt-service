@@ -49,19 +49,36 @@
 ### 1.1 Flutter 앱 → STT 서버 흐름
 
 1. Flutter 앱에서 녹음 시작, 16kHz mono PCM ring buffer 운영
-2. 매 10초(첫 청크는 10초, 이후 청크는 마지막 2초를 다음 청크 시작에 포함) 청크 파일 생성
-3. 각 chunk를 같은 `recording_id`와 증가하는 `chunk_index`로 업로드, `duration_sec=10`, `overlap_sec=2`
-4. 서버는 chunk 파일을 저장하고 `jobs` 테이블에 등록 (HTTP 202)
-5. 단일 worker가 chunk를 `(recording_id, chunk_index)` 순서로 처리
+2. 녹음 시작 직전에 `POST /api/v1/recordings`로 서버에서 `recording_id` 발급
+3. 매 10초(첫 청크는 10초, 이후 청크는 마지막 2초를 다음 청크 시작에 포함) 청크 파일 생성
+4. 각 chunk를 같은 `recording_id`와 증가하는 `chunk_index`로 업로드, `duration_sec=10`, `overlap_sec=2`
+5. 서버는 chunk 파일을 저장하고 `jobs` 테이블에 등록 (HTTP 202)
+6. 단일 worker가 chunk를 `(recording_id, chunk_index)` 순서로 처리
    - ffmpeg normalize → whisper.cpp STT → ECAPA embedding → registry 매칭 → segments 저장
    - 청크 N의 segments 중 시작 2초 구간은 청크 N-1의 마지막 2초 segments를 덮어쓰기
-6. Flutter는 `GET /chunks/{N}` 폴링으로 청크별 결과(텍스트 + speaker 라벨) 수신
-7. 텍스트 이어붙이기/UI 표시는 Flutter가 static하게 처리
-8. 녹음 종료 시 앱이 `POST /finalize` 호출
-9. 서버는 누락 chunk를 점검하고, 메모리 여유가 있으면 전체 concat 오디오로 pyannote 3.1 1회 실행해 speaker 라벨 재정렬
-10. Flutter는 finalize 응답 또는 polling으로 최종 transcript/Markdown을 조회
+7. Flutter는 `GET /chunks/{N}` 폴링으로 청크별 결과(텍스트 + speaker 라벨) 수신
+8. 텍스트 이어붙이기/UI 표시는 Flutter가 static하게 처리
+9. 녹음 종료 시 앱이 `POST /finalize` 호출
+10. 서버는 누락 chunk를 점검하고, 메모리 여유가 있으면 전체 concat 오디오로 pyannote 3.1 1회 실행해 speaker 라벨 재정렬
+11. Flutter는 finalize 응답 또는 polling으로 최종 transcript/Markdown을 조회
 
 ### 1.2 필수 API
+
+#### POST /api/v1/recordings
+
+- 새 녹음 세션을 만들고 서버에서 `recording_id`를 발급한다.
+- Authorization: Bearer token required
+- request body: 없음
+- success:
+  - HTTP 201
+  - body:
+    ```json
+    {
+      "recording_id": "rec-0123456789abcdef0123456789abcdef",
+      "status": "created",
+      "request_id": "..."
+    }
+    ```
 
 #### POST /api/v1/recordings/{recording_id}/chunks
 

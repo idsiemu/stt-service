@@ -60,10 +60,11 @@ class EventBus:
         self._lock = asyncio.Lock()
 
     def publish_sync(
-        self, recording_id: str, event_type: str, payload: dict[str, Any]
+        self, recording_id: str, event_type: str, payload: dict[str, Any], *, user_id: str | None = None
     ) -> PublishedEvent:
         with session_scope() as session:
             row = Event(
+                user_id=user_id,
                 recording_id=recording_id,
                 event_type=event_type,
                 payload=payload,

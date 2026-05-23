@@ -33,6 +33,10 @@ class Settings(BaseSettings):
 
     hf_token: str = ""
 
+    jwt_secret_key: str = "dev-only-change-me"
+    jwt_expires_minutes: int = 60 * 24 * 30
+    llm_token_encryption_key: str = "dev-only-llm-key"
+
     worker_concurrency: int = 1
     worker_poll_interval_sec: float = 1.0
     job_max_attempts: int = 3

@@ -87,7 +87,7 @@ def run_once(worker_id: str | None = None) -> bool:
                     "details": {},
                 },
             }
-            get_event_bus().publish_sync(job.recording_id, "chunk_failed", payload)
+            get_event_bus().publish_sync(job.recording_id, "chunk_failed", payload, user_id=job.user_id)
             return True
 
 
@@ -119,7 +119,7 @@ def _handle_chunk_job(session: Session, job: Job) -> None:
         diarization_mode=decision.diarization_mode,
         stt_model=decision.stt_model,
     )
-    get_event_bus().publish_sync(job.recording_id, "chunk_completed", payload)
+    get_event_bus().publish_sync(job.recording_id, "chunk_completed", payload, user_id=job.user_id)
 
 
 def _handle_finalize_job(session: Session, job: Job) -> None:
@@ -131,6 +131,7 @@ def _handle_finalize_job(session: Session, job: Job) -> None:
         job.recording_id,
         "finalize_started",
         {"recording_id": job.recording_id},
+        user_id=job.user_id,
     )
 
     diarized = False
@@ -169,7 +170,7 @@ def _handle_finalize_job(session: Session, job: Job) -> None:
         "missing_chunks": _missing_chunk_indexes(session, job.recording_id),
         "total_segments": int(total_segments or 0),
     }
-    get_event_bus().publish_sync(job.recording_id, "finalize_completed", payload)
+    get_event_bus().publish_sync(job.recording_id, "finalize_completed", payload, user_id=job.user_id)
 
 
 def _missing_chunk_indexes(session: Session, recording_id: str) -> list[int]:

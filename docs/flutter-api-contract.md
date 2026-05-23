@@ -7,15 +7,175 @@
 - 모든 요청에 `X-Request-Id` 헤더(UUIDv4) 권장. 서버는 응답에 같은 값을 echo한다. 없으면 서버가 부여.
 - 에러는 항상 동일 envelope (`error.error_code / message / details / request_id`)
 - 오디오 포맷: webm/opus, m4a/aac, wav 모두 허용. 서버에서 16kHz mono PCM으로 normalize.
+- `/healthz`, `/readyz`, `/api/v1/auth/register`, `/api/v1/auth/login` 외의 앱 API는 `Authorization: Bearer {jwt}` 헤더가 필요하다.
+- access token은 STT 서비스 자체 JWT다. ChatGPT/Codex/Hermes 토큰이 아니다.
 
 ---
 
-## 1. 녹음 라이프사이클 개요
+## 1. 사용자 인증
+
+### POST `/auth/register`
+
+이메일/비밀번호 기반 회원가입. 가입 성공 시 바로 사용할 수 있는 JWT를 반환한다.
+
+Request:
+
+```json
+{
+  "email": "user@example.com",
+  "password": "secret-pass-123",
+  "password_confirm": "secret-pass-123",
+  "display_name": "사용자1"
+}
+```
+
+Success — 201:
+
+```json
+{
+  "user_id": "usr_01...",
+  "email": "user@example.com",
+  "access_token": "eyJ...",
+  "token_type": "bearer"
+}
+```
+
+### POST `/auth/login`
+
+Request:
+
+```json
+{
+  "email": "user@example.com",
+  "password": "secret-pass-123"
+}
+```
+
+Success — 200:
+
+```json
+{
+  "user_id": "usr_01...",
+  "email": "user@example.com",
+  "access_token": "eyJ...",
+  "token_type": "bearer"
+}
+```
+
+Flutter 저장값:
+
+- `access_token`: 이후 모든 STT/LLM 요청의 Authorization 헤더에 사용
+- `user_id`, `email`: 표시/디버깅용
+
+Authorization 예:
+
+```http
+Authorization: Bearer eyJ...
+```
+
+---
+
+## 2. LLM connection 관리
+
+중요: 이 connection은 STT 백엔드 DB에 사용자별로 저장되는 앱용 연결이다. Hermes Agent의 Codex/ChatGPT 연결과 완전히 분리된다.
+
+### POST `/llm-connections/codex/device/start`
+
+Flutter 기본 Codex 연결 방식. 서버가 Hermes와 같은 device-code UX를 자체 구현한다. Hermes 계정/auth 파일은 사용하지 않는다.
+
+Request:
+
+```json
+{
+  "model": "gpt-5-codex"
+}
+```
+
+Success — 201:
+
+```json
+{
+  "deviceSessionId": "devsess_...",
+  "verificationUri": "https://auth.openai.com/codex/device",
+  "userCode": "ABCD-EFGH",
+  "expiresIn": 900,
+  "interval": 5,
+  "status": "pending"
+}
+```
+
+앱은 `verificationUri`와 `userCode`를 표시하고, 사용자가 인증 페이지에서 코드를 입력하는 동안 아래 status API를 polling한다.
+
+### GET `/llm-connections/codex/device/status/{device_session_id}`
+
+대기 중:
+
+```json
+{
+  "status": "pending"
+}
+```
+
+연결 완료:
+
+```json
+{
+  "status": "connected",
+  "connectionId": "llmconn_...",
+  "provider": "codex",
+  "accountEmail": null,
+  "model": "gpt-5-codex"
+}
+```
+
+만료:
+
+```json
+{
+  "status": "expired"
+}
+```
+
+주의: 응답에는 access token, refresh token, device_auth_id가 절대 나오지 않는다. 다른 사용자의 `device_session_id`는 404 처리한다.
+
+### POST `/llm-connections/codex`
+
+Legacy/manual-token endpoint. Flutter에서는 사용하지 않는다. 테스트/관리자용으로만 남겨둔다.
+
+### POST `/llm-connections/openai-api-key`
+
+Codex 공식 device/OAuth flow가 불확실할 때의 공식 API-key fallback.
+
+Request:
+
+```json
+{
+  "account_email": "user@example.com",
+  "model": "gpt-4.1-mini",
+  "api_key": "sk-...",
+  "scopes": ["summary"]
+}
+```
+
+Success 응답 shape는 Codex connection과 동일하며 `provider`는 `openai_api_key`다.
+
+### GET `/llm-connections`
+
+현재 로그인 사용자에게 연결된 활성 LLM connection 목록.
+
+### DELETE `/llm-connections/{connection_id}`
+
+현재 로그인 사용자의 connection만 revoke한다. 다른 사용자의 connection_id는 찾을 수 없는 것처럼 404 처리한다.
+
+---
+
+## 3. 녹음 라이프사이클 개요
 
 ```
 [Flutter]                                   [STT API]
   │ recording 시작                                │
-  │  - recording_id 생성 (uuid 또는 meeting-yyyyMMdd-nnn)
+  ├── POST /recordings ─────────────────────►  recording_id 발급
+  │ ◄── 201 {recording_id, status: created}        │
   │  - 16kHz mono PCM ring buffer 시작
   │                                               │
   ├── GET /recordings/{rid}/events  ──────────► SSE 연결 (구독 시작)
@@ -43,7 +203,35 @@
 
 ---
 
-## 2. 청크 업로드
+## 4. 레코딩 생성
+
+### POST `/recordings`
+
+새 녹음 세션을 시작하기 전에 서버에서 `recording_id`를 발급받는다. 이후 청크 업로드, SSE 구독, finalize, transcript 조회에 이 값을 그대로 사용한다.
+
+- Authorization: required
+- Request body: 없음
+
+### 성공 응답 — 201 Created
+
+```json
+{
+  "recording_id": "rec-0123456789abcdef0123456789abcdef",
+  "status": "created",
+  "request_id": "9f3a..."
+}
+```
+
+Flutter 권장 흐름:
+
+1. 사용자가 녹음 시작 버튼을 누르면 `POST /recordings` 호출
+2. 응답의 `recording_id`를 현재 녹음 세션 상태에 저장
+3. 같은 `recording_id`로 `/recordings/{recording_id}/events` 구독
+4. 같은 `recording_id`로 `/recordings/{recording_id}/chunks` 업로드 시작
+
+---
+
+## 5. 청크 업로드
 
 ### POST `/recordings/{recording_id}/chunks`
 
@@ -94,7 +282,7 @@
 
 ---
 
-## 3. SSE 이벤트 구독 (실시간 결과 수신)
+## 6. SSE 이벤트 구독 (실시간 결과 수신)
 
 ### GET `/recordings/{recording_id}/events`
 
@@ -201,7 +389,7 @@ void _scheduleReconnect(String recordingId) {
 
 ---
 
-## 4. ChunkResult 스키마 (상세)
+## 7. ChunkResult 스키마 (상세)
 
 | field | type | nullable | 설명 |
 |---|---|---|---|
@@ -232,7 +420,7 @@ void _scheduleReconnect(String recordingId) {
 
 ---
 
-## 5. 상태 / 트랜스크립트 조회 (폴링 fallback)
+## 8. 상태 / 트랜스크립트 조회 (폴링 fallback)
 
 ### GET `/recordings/{recording_id}`
 
@@ -285,7 +473,7 @@ _2026-05-18 10:30:00 ~ 11:30:30_
 
 ---
 
-## 6. 종료 / Finalize
+## 9. 종료 / Finalize
 
 ### POST `/recordings/{recording_id}/finalize`
 
@@ -307,7 +495,50 @@ _2026-05-18 10:30:00 ~ 11:30:30_
 
 ---
 
-## 7. Flutter 측 권장 아키텍처
+## 10. 요약 생성 / 조회
+
+### POST `/recordings/{recording_id}/summary`
+
+현재 로그인 사용자의 recording과 LLM connection을 검증한 뒤 summary row를 생성한다.
+
+Request:
+
+```json
+{
+  "llmConnectionId": "llmconn_...",
+  "summaryType": "meeting_minutes"
+}
+```
+
+Success — 201:
+
+```json
+{
+  "recordingId": "meeting-20260518-001",
+  "summaryId": "sum_...",
+  "llmConnectionId": "llmconn_...",
+  "provider": "codex",
+  "model": "gpt-5-codex",
+  "markdown": "# Meeting Summary\n..."
+}
+```
+
+서버 검증:
+
+- `recording.user_id == current_user.id`
+- `llm_connection.user_id == current_user.id`
+- connection이 revoked 상태가 아님
+- transcript segment가 하나 이상 존재함
+
+현재 MVP 구현은 Hermes를 호출하지 않고 local placeholder markdown을 저장한다. 실제 Codex/OpenAI provider adapter는 공식 호출 방식 확정 후 이 내부 구현을 교체한다.
+
+### GET `/recordings/{recording_id}/summary`
+
+현재 로그인 사용자의 summary 목록만 반환한다.
+
+---
+
+## 11. Flutter 측 권장 아키텍처
 
 ```
 AudioCapture (16kHz mono PCM)
@@ -359,7 +590,7 @@ absolute start time of segment in chunk N
 
 ---
 
-## 8. 에러 envelope 표준
+## 12. 에러 envelope 표준
 
 ```json
 {
@@ -385,7 +616,7 @@ absolute start time of segment in chunk N
 
 ---
 
-## 9. 헬스 / readiness
+## 13. 헬스 / readiness
 
 - `GET /healthz` — 서버 alive (200 OK)
 - `GET /readyz` — 의존성 점검:
@@ -406,7 +637,7 @@ absolute start time of segment in chunk N
 
 ---
 
-## 10. 버전 / 변경 정책
+## 14. 버전 / 변경 정책
 
 - API 호환성 깨지는 변경은 `/api/v2` 로 분리.
 - 마이너 필드 추가는 v1 유지. Flutter는 unknown field를 무시한다.

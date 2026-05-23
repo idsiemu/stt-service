@@ -14,8 +14,10 @@ def enqueue_chunk_stt(
     *,
     recording_id: str,
     chunk_index: int,
+    user_id: str | None = None,
 ) -> Job:
     job = Job(
+        user_id=user_id,
         recording_id=recording_id,
         chunk_index=chunk_index,
         kind="chunk_stt",
@@ -26,8 +28,9 @@ def enqueue_chunk_stt(
     return job
 
 
-def enqueue_finalize(session: Session, *, recording_id: str) -> Job:
+def enqueue_finalize(session: Session, *, recording_id: str, user_id: str | None = None) -> Job:
     job = Job(
+        user_id=user_id,
         recording_id=recording_id,
         chunk_index=None,
         kind="finalize_pyannote",

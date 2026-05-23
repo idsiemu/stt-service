@@ -31,6 +31,8 @@ def _configure_settings(tmp_path_factory: pytest.TempPathFactory):
 @pytest.fixture(autouse=True)
 def _clean_database() -> Generator[None, None, None]:
     """Recreate schema before each test using the recording_test DB."""
+    os.environ.pop("API_TOKEN", None)
+    reset_settings_cache()
     reset_engine()
     engine = get_engine()
     # Drop and recreate all tables for isolation
@@ -43,7 +45,18 @@ def _clean_database() -> Generator[None, None, None]:
 
 @pytest.fixture
 def client() -> TestClient:
-    return TestClient(create_app())
+    client = TestClient(create_app())
+    resp = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "test-user@example.com",
+            "password": "secret-pass-123",
+            "password_confirm": "secret-pass-123",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    client.headers.update({"Authorization": f"Bearer {resp.json()['access_token']}"})
+    return client
 
 
 @pytest.fixture

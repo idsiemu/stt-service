@@ -43,6 +43,7 @@ def match_or_register(
     session: Session,
     *,
     recording_id: str,
+    user_id: str | None = None,
     embedding: np.ndarray,
     threshold: float | None = None,
     ema_alpha: float | None = None,
@@ -77,6 +78,7 @@ def match_or_register(
     seq = _next_speaker_seq(session, recording_id)
     speaker_id = f"spk_{recording_id}_{seq:02d}"
     profile = VoiceProfile(
+        user_id=user_id,
         recording_id=recording_id,
         speaker_id=speaker_id,
         centroid=_pack(embedding),

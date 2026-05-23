@@ -74,6 +74,7 @@ def process_chunk(
                 match = match_or_register(
                     session,
                     recording_id=recording_id,
+                    user_id=chunk.user_id,
                     embedding=emb.vector,
                 )
                 speaker = match.speaker_id
@@ -84,6 +85,7 @@ def process_chunk(
 
         seg = Segment(
             recording_id=recording_id,
+            user_id=chunk.user_id,
             chunk_index=chunk_index,
             start_sec=abs_start,
             end_sec=abs_end,
