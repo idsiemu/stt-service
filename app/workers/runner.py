@@ -9,7 +9,6 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.diarization.finalize import run_finalize_diarization
 from app.diarization.pyannote_full import (
     FinalizeDiarizer,
     PyannoteFinalizeDiarizer,
@@ -18,8 +17,9 @@ from app.domain.resource_policy import decide
 from app.settings import get_settings
 from app.storage.db import session_scope
 from app.storage.orm import Chunk, Job, Recording, Segment
+from app.stt.whisper_cpp import WhisperCppNotConfiguredError
 from app.workers.events import get_event_bus
-from app.workers.factory import get_embedding_engine, get_stt_engine
+from app.workers.factory import get_embedding_engine, get_live_diarizer, get_stt_engine
 from app.workers.processor import ProcessingDeps, chunk_result_payload, process_chunk
 from app.workers.queue import claim_next_job, complete_job, fail_job
 
@@ -78,17 +78,36 @@ def run_once(worker_id: str | None = None) -> bool:
         except Exception as exc:
             log.exception("job %s failed", job.id)
             fail_job(session, job, error=f"{type(exc).__name__}: {exc}")
+            error_code = _worker_error_code(exc)
+            if job.kind == "chunk_stt" and job.chunk_index is not None:
+                chunk = session.scalar(
+                    select(Chunk).where(
+                        Chunk.recording_id == job.recording_id,
+                        Chunk.chunk_index == job.chunk_index,
+                    )
+                )
+                if chunk is not None:
+                    chunk.status = "failed"
+                    chunk.error_message = str(exc)
             payload: dict[str, Any] = {
                 "recording_id": job.recording_id,
                 "chunk_index": job.chunk_index,
                 "error": {
-                    "error_code": "WORKER_FAILURE",
+                    "error_code": error_code,
                     "message": str(exc),
                     "details": {},
                 },
             }
             get_event_bus().publish_sync(job.recording_id, "chunk_failed", payload, user_id=job.user_id)
             return True
+
+
+def _worker_error_code(exc: Exception) -> str:
+    if isinstance(exc, WhisperCppNotConfiguredError) and "model file not found" in str(exc):
+        return "STT_MODEL_NOT_FOUND"
+    if isinstance(exc, WhisperCppNotConfiguredError):
+        return "STT_ENGINE_NOT_CONFIGURED"
+    return "WORKER_FAILURE"
 
 
 def _handle_chunk_job(session: Session, job: Job) -> None:
@@ -110,6 +129,7 @@ def _handle_chunk_job(session: Session, job: Job) -> None:
         stt_engine=get_stt_engine(),
         embedding_engine=get_embedding_engine(),
         resource_decision=decision,
+        live_diarizer=get_live_diarizer(),
     )
     process_chunk(session, chunk=chunk, deps=deps)
 
@@ -134,25 +154,12 @@ def _handle_finalize_job(session: Session, job: Job) -> None:
         user_id=job.user_id,
     )
 
+    # Finalize is now metadata-only. Live chunk processing is the source of truth
+    # for speaker assignment; running full-file pyannote here can be very slow for
+    # long recordings and would rewrite already-streamed speaker IDs.
     diarized = False
-    skip_reason: str | None = None
+    skip_reason: str | None = "finalize diarization disabled; live chunk diarization is authoritative"
     label_mapping: dict[str, str] = {}
-
-    diarizer = get_finalize_diarizer()
-    if diarizer is None:
-        skip_reason = "pyannote not configured (HF_TOKEN missing or load failed)"
-    else:
-        try:
-            success, mapping, reason = run_finalize_diarization(
-                session, recording_id=job.recording_id, diarizer=diarizer
-            )
-            diarized = success
-            label_mapping = mapping
-            if not success:
-                skip_reason = reason
-        except Exception as exc:
-            log.exception("finalize diarization failed for %s", job.recording_id)
-            skip_reason = f"{type(exc).__name__}: {exc}"
 
     rec.status = "completed"
     rec.finalized_at = datetime.now(UTC)

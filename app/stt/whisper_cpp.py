@@ -50,16 +50,11 @@ class WhisperCppEngine(SttEngine):
                 f"model file not found: {model_path}. Build whisper.cpp and download model."
             )
 
-        # whisper-cli writes <wav_path>.json next to the wav
-        cmd = [
-            self.binary,
-            "-m", str(model_path),
-            "-f", str(wav_path),
-            "-l", language,
-            "-of", str(wav_path),  # output prefix
-            "--output-json",
-            "-nt", "-np",
-        ]
+        # whisper-cli writes <wav_path>.json next to the wav. Keep timestamps
+        # enabled: diarization aligns STT text to speaker turns by time overlap.
+        # Passing -nt/--no-timestamps collapses each 10s chunk into one broad
+        # segment, so mixed-speaker dialogue gets assigned to a single speaker.
+        cmd = self._build_command(wav_path, model=model, language=language)
         try:
             result = subprocess.run(
                 cmd,
@@ -91,6 +86,22 @@ class WhisperCppEngine(SttEngine):
             )
 
         data = json.loads(json_path.read_text(encoding="utf-8"))
+        return self.parse_json(data)
+
+    def _build_command(self, wav_path: Path, *, model: str, language: str) -> list[str]:
+        model_path = self.model_path(model)
+        return [
+            self.binary,
+            "-m", str(model_path),
+            "-f", str(wav_path),
+            "-l", language,
+            "-of", str(wav_path),  # output prefix
+            "--output-json",
+            "-np",
+        ]
+
+    @staticmethod
+    def parse_json(data: dict) -> list[SttSegment]:
         return _parse_whisper_json(data)
 
 

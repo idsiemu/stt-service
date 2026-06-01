@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     whisper_lang: str = "ko"
     stt_timeout_sec: int = 30
 
-    diarization_mode: str = "registry+finalize"
+    diarization_mode: str = "registry"
     diarization_threshold: float = 0.7
     embedding_ema_alpha: float = 0.1
 

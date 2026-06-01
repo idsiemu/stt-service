@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.audio.normalize import normalize_to_wav
 from app.diarization.base import EmbeddingEngine
+from app.diarization.live import LiveDiarizationTurn, LiveDiarizer
 from app.diarization.registry import match_or_register
 from app.domain.models import DiarizationMode
 from app.domain.resource_policy import ResourceDecision
@@ -24,6 +25,7 @@ class ProcessingDeps:
     stt_engine: SttEngine
     embedding_engine: EmbeddingEngine
     resource_decision: ResourceDecision
+    live_diarizer: LiveDiarizer | None = None
 
 
 def process_chunk(
@@ -58,26 +60,47 @@ def process_chunk(
     # where chunk_offset_sec = (chunk.started_at - first_chunk.started_at).total_seconds()
     chunk_offset_sec = _chunk_offset_sec(session, chunk)
 
-    # 4. For each segment: extract embedding + match registry (if diarization enabled)
+    # 4. Run live diarization once for this chunk. Its local SPEAKER_XX labels are
+    # not persisted; we persist/match the returned voice vectors against the
+    # recording-level registry so speaker IDs remain stable across chunks.
     diarization_mode = deps.resource_decision.diarization_mode
+    live_turns: list[LiveDiarizationTurn] = []
+    if diarization_mode != DiarizationMode.DISABLED and deps.live_diarizer is not None:
+        live_turns = deps.live_diarizer.diarize(wav_path)
+
+    # 5. For each STT segment: prefer overlapping live diarization vector, then
+    # fall back to the legacy segment embedder if live diarization is unavailable.
     persisted: list[Segment] = []
     for s in stt_segments:
         speaker = None
         confidence = s.confidence
         if diarization_mode != DiarizationMode.DISABLED:
-            emb = deps.embedding_engine.extract(
-                wav_path, start_sec=s.start_sec, end_sec=s.end_sec
-            )
-            if emb.low_confidence:
-                speaker = "uncertain"
+            live_turn = _best_overlapping_turn(live_turns, s.start_sec, s.end_sec)
+            if live_turn is not None:
+                if live_turn.low_confidence:
+                    speaker = "uncertain"
+                else:
+                    match = match_or_register(
+                        session,
+                        recording_id=recording_id,
+                        user_id=chunk.user_id,
+                        embedding=live_turn.embedding,
+                    )
+                    speaker = match.speaker_id
             else:
-                match = match_or_register(
-                    session,
-                    recording_id=recording_id,
-                    user_id=chunk.user_id,
-                    embedding=emb.vector,
+                emb = deps.embedding_engine.extract(
+                    wav_path, start_sec=s.start_sec, end_sec=s.end_sec
                 )
-                speaker = match.speaker_id
+                if emb.low_confidence:
+                    speaker = "uncertain"
+                else:
+                    match = match_or_register(
+                        session,
+                        recording_id=recording_id,
+                        user_id=chunk.user_id,
+                        embedding=emb.vector,
+                    )
+                    speaker = match.speaker_id
 
         abs_start = chunk_offset_sec + s.start_sec
         abs_end = chunk_offset_sec + s.end_sec
@@ -123,6 +146,19 @@ def process_chunk(
         rec.status = "receiving"
 
     return persisted
+
+
+def _best_overlapping_turn(
+    turns: list[LiveDiarizationTurn], start_sec: float, end_sec: float
+) -> LiveDiarizationTurn | None:
+    best: LiveDiarizationTurn | None = None
+    best_overlap = 0.0
+    for turn in turns:
+        overlap = max(0.0, min(end_sec, turn.end_sec) - max(start_sec, turn.start_sec))
+        if overlap > best_overlap:
+            best = turn
+            best_overlap = overlap
+    return best
 
 
 def _chunk_offset_sec(session: Session, chunk: Chunk) -> float:

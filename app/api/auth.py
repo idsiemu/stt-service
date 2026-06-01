@@ -14,7 +14,7 @@ from app.security.jwt import create_jwt, decode_jwt
 from app.security.passwords import hash_password, verify_password
 from app.settings import get_settings
 from app.storage.db import session_scope
-from app.storage.orm import UserAccount
+from app.storage.orm import LlmConnection, UserAccount
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -52,6 +52,9 @@ class AuthResponse(BaseModel):
     email: str
     access_token: str
     token_type: str = "bearer"
+    display_name: str | None = None
+    has_llm_connection: bool = False
+    active_llm_connection: dict | None = None
 
 
 def _new_id(prefix: str) -> str:
@@ -68,6 +71,40 @@ def _issue_token(user_id: str) -> str:
         subject=user_id,
         secret=settings.jwt_secret_key,
         expires_in_seconds=settings.jwt_expires_minutes * 60,
+    )
+
+
+def _public_connection(conn: LlmConnection) -> dict:
+    return {
+        "connectionId": conn.id,
+        "provider": conn.provider,
+        "accountEmail": conn.account_email,
+        "model": conn.model,
+        "status": conn.status,
+    }
+
+
+def _active_llm_connection_for_user(user_id: str) -> dict | None:
+    with session_scope() as session:
+        conn = session.scalar(
+            select(LlmConnection)
+            .where(LlmConnection.user_id == user_id)
+            .where(LlmConnection.revoked_at.is_(None))
+            .where(LlmConnection.status == "connected")
+            .order_by(LlmConnection.created_at.desc())
+        )
+        return _public_connection(conn) if conn is not None else None
+
+
+def _auth_response(user: UserAccount, token: str) -> AuthResponse:
+    active = _active_llm_connection_for_user(user.id)
+    return AuthResponse(
+        user_id=user.id,
+        email=user.email,
+        display_name=user.display_name,
+        access_token=token,
+        has_llm_connection=active is not None,
+        active_llm_connection=active,
     )
 
 
@@ -99,7 +136,7 @@ def register(payload: RegisterRequest) -> AuthResponse:
         session.add(user)
         session.flush()
         token = _issue_token(user.id)
-        return AuthResponse(user_id=user.id, email=user.email, access_token=token)
+        return _auth_response(user, token)
 
 
 @router.post("/login", response_model=AuthResponse)
@@ -115,7 +152,7 @@ def login(payload: LoginRequest) -> AuthResponse:
                 details={},
             )
         token = _issue_token(user.id)
-        return AuthResponse(user_id=user.id, email=user.email, access_token=token)
+        return _auth_response(user, token)
 
 
 def get_current_user(authorization: Annotated[str | None, Header()] = None) -> UserAccount:
@@ -159,6 +196,21 @@ def get_current_user(authorization: Annotated[str | None, Header()] = None) -> U
 
 
 CurrentUser = Annotated[UserAccount, Depends(get_current_user)]
+
+
+@router.get("/me")
+def me(current_user: CurrentUser) -> dict:
+    active = _active_llm_connection_for_user(current_user.id)
+    return {
+        "user": {
+            "id": current_user.id,
+            "email": current_user.email,
+            "displayName": current_user.display_name,
+        },
+        "isAuthenticated": True,
+        "hasLlmConnection": active is not None,
+        "activeLlmConnection": active,
+    }
 
 
 def register_api_token_auth(app):  # Backward-compatible no-op for older imports.

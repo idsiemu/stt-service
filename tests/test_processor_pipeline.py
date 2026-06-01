@@ -1,9 +1,11 @@
 from datetime import UTC, datetime
 from pathlib import Path
 
+import numpy as np
 from sqlalchemy import select
 
 from app.diarization.base import EmbeddingResult
+from app.diarization.live import LiveDiarizationTurn
 from app.diarization.mock import fixed_embedding
 from app.domain.models import DiarizationMode
 from app.domain.resource_policy import ResourceDecision
@@ -20,10 +22,25 @@ class _FixedEmbedder:
 
     def __init__(self, label_by_window: dict[tuple[float, float], str]) -> None:
         self._labels = label_by_window
+        self.calls: list[tuple[float, float]] = []
 
     def extract(self, wav_path: Path, *, start_sec: float, end_sec: float) -> EmbeddingResult:
+        self.calls.append((start_sec, end_sec))
         label = self._labels.get((round(start_sec, 2), round(end_sec, 2)), "default")
         return EmbeddingResult(vector=fixed_embedding(label, dim=16), low_confidence=False)
+
+
+class _FixedLiveDiarizer:
+    name = "fixed_live"
+    dim = 16
+
+    def __init__(self, turns: list[LiveDiarizationTurn]) -> None:
+        self._turns = turns
+        self.calls = 0
+
+    def diarize(self, wav_path: Path) -> list[LiveDiarizationTurn]:
+        self.calls += 1
+        return list(self._turns)
 
 
 def _write_wav(path: Path, content: bytes = b"raw-bytes") -> Path:
@@ -48,6 +65,104 @@ def _make_chunk(session, recording_id, chunk_index, *, duration=10.0, overlap=0.
     session.add(chunk)
     session.flush()
     return chunk
+
+
+def test_live_diarizer_turn_vector_assigns_speaker_without_segment_embedder(tmp_path, monkeypatch):
+    """Chunk processing should use live diarization turn vectors as the speaker source."""
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    from app.settings import reset_settings_cache
+
+    reset_settings_cache()
+    monkeypatch.setattr(
+        "app.workers.processor.normalize_to_wav",
+        lambda src, dst, **kw: (dst.parent.mkdir(parents=True, exist_ok=True), dst.write_bytes(b"wav"), dst)[2],
+    )
+    decision = ResourceDecision(
+        stt_model="mock", diarization_mode=DiarizationMode.REGISTRY,
+        available_memory_gb=10.0, reason="test",
+    )
+    live = _FixedLiveDiarizer([
+        LiveDiarizationTurn(
+            start_sec=0.0,
+            end_sec=10.0,
+            speaker_label="SPEAKER_00",
+            embedding=fixed_embedding("alice", dim=16),
+        )
+    ])
+    fallback_embedder = _FixedEmbedder({(1.0, 4.0): "bob"})
+    deps = ProcessingDeps(
+        stt_engine=MockSttEngine(segments=[SttSegment(start_sec=1.0, end_sec=4.0, text="hello")]),
+        embedding_engine=fallback_embedder,
+        live_diarizer=live,
+        resource_decision=decision,
+    )
+    raw0 = _write_wav(tmp_path / "live/raw/chunk-0.wav")
+
+    with session_scope() as session:
+        _make_chunk(session, "live", 0, raw_path=raw0)
+    with session_scope() as session:
+        chunk = session.scalar(select(Chunk).where(Chunk.recording_id == "live", Chunk.chunk_index == 0))
+        process_chunk(session, chunk=chunk, deps=deps)
+
+    with session_scope() as session:
+        seg = session.scalar(select(Segment).where(Segment.recording_id == "live"))
+        assert seg is not None
+        assert seg.speaker == "spk_live_01"
+        assert live.calls == 1
+        assert fallback_embedder.calls == []
+
+
+def test_live_diarizer_vectors_keep_same_speaker_across_chunks_even_when_local_labels_change(tmp_path, monkeypatch):
+    """Per-chunk pyannote labels are local; persisted vectors must keep global speaker identity stable."""
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    from app.settings import reset_settings_cache
+
+    reset_settings_cache()
+    monkeypatch.setattr(
+        "app.workers.processor.normalize_to_wav",
+        lambda src, dst, **kw: (dst.parent.mkdir(parents=True, exist_ok=True), dst.write_bytes(b"wav"), dst)[2],
+    )
+    decision = ResourceDecision(
+        stt_model="mock", diarization_mode=DiarizationMode.REGISTRY,
+        available_memory_gb=10.0, reason="test",
+    )
+    alice_vector = fixed_embedding("alice", dim=16)
+    raw0 = _write_wav(tmp_path / "live2/raw/chunk-0.wav")
+    raw1 = _write_wav(tmp_path / "live2/raw/chunk-1.wav")
+
+    with session_scope() as session:
+        _make_chunk(session, "live2", 0, raw_path=raw0)
+    with session_scope() as session:
+        chunk = session.scalar(select(Chunk).where(Chunk.recording_id == "live2", Chunk.chunk_index == 0))
+        deps0 = ProcessingDeps(
+            stt_engine=MockSttEngine(segments=[SttSegment(1.0, 4.0, "first")]),
+            embedding_engine=_FixedEmbedder({}),
+            live_diarizer=_FixedLiveDiarizer([
+                LiveDiarizationTurn(0.0, 10.0, "SPEAKER_00", alice_vector)
+            ]),
+            resource_decision=decision,
+        )
+        process_chunk(session, chunk=chunk, deps=deps0)
+
+    with session_scope() as session:
+        _make_chunk(session, "live2", 1, raw_path=raw1)
+    with session_scope() as session:
+        chunk = session.scalar(select(Chunk).where(Chunk.recording_id == "live2", Chunk.chunk_index == 1))
+        deps1 = ProcessingDeps(
+            stt_engine=MockSttEngine(segments=[SttSegment(1.0, 4.0, "second")]),
+            embedding_engine=_FixedEmbedder({}),
+            live_diarizer=_FixedLiveDiarizer([
+                LiveDiarizationTurn(0.0, 10.0, "SPEAKER_01", alice_vector + np.float32(0.001))
+            ]),
+            resource_decision=decision,
+        )
+        process_chunk(session, chunk=chunk, deps=deps1)
+
+    with session_scope() as session:
+        segs = session.scalars(
+            select(Segment).where(Segment.recording_id == "live2").order_by(Segment.chunk_index)
+        ).all()
+        assert [s.speaker for s in segs] == ["spk_live2_01", "spk_live2_01"]
 
 
 def test_same_voice_yields_same_speaker_across_chunks(tmp_path, monkeypatch):

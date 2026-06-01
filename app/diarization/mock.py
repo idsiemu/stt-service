@@ -49,6 +49,33 @@ class MockEmbeddingEngine(EmbeddingEngine):
         return EmbeddingResult(vector=vec, low_confidence=low_conf)
 
 
+class SingleSpeakerFallbackEmbeddingEngine(EmbeddingEngine):
+    """Fallback when no real speaker embedding model is configured.
+
+    Whisper-only live STT has no reliable per-speaker embedding. Returning a
+    deterministic single-speaker vector is safer than minting a new fake speaker
+    for every chunk, and keeps the speaker id stable until real diarization is
+    available/finalized.
+    """
+
+    name = "single_speaker_fallback_embedding"
+    dim = 16
+
+    def __init__(self, dim: int = 16) -> None:
+        self.dim = dim
+        self._vector = fixed_embedding("single-speaker-fallback", dim=dim)
+
+    def extract(
+        self,
+        wav_path: Path,  # noqa: ARG002
+        *,
+        start_sec: float,
+        end_sec: float,
+    ) -> EmbeddingResult:
+        duration = max(0.0, end_sec - start_sec)
+        return EmbeddingResult(vector=self._vector, low_confidence=duration < 1.0)
+
+
 def fixed_embedding(label: str, dim: int = 16) -> np.ndarray:
     """For tests: stable vector keyed by a string label."""
     seed = int.from_bytes(hashlib.sha256(label.encode()).digest()[:8], "little") & 0x7FFFFFFF
